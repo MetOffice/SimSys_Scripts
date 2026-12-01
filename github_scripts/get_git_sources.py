@@ -6,14 +6,34 @@
 """
 Helper functions for cloning git sources in command line builds
 
-Reads CONFLICT_IGNORES environment variable to get a list of comma-separated
-files/directories to ignore merge conflicts in. These should be relative to the
-top-level of the repo. If not set, then a default list is defined below.
+Merge conflicts are resolved file by file using rules read from environment
+variables. Paths are relative to the top-level of the repo:
+
+CONFLICT_RULES
+    Comma-separated `pattern=strategy` rules; the first matching rule wins.
+    A pattern containing `*`, `?` or `[` is a glob matched against the whole
+    path (`*` also matches `/`), otherwise it matches that file or everything
+    under that directory. Strategies:
+      ours   - keep the version merged so far (removed if it has none)
+      theirs - take the version from the branch being merged (removed if it
+               has none)
+      union  - keep the lines from both sides, for list-like files; if only
+               one side has the file, keep it
+      fail   - leave the conflict for the user
+CONFLICT_IGNORES
+    Comma-separated paths resolved with `ours`, checked after CONFLICT_RULES.
+    If neither variable is set, DEFAULT_CONFLICT_RULES is used.
+CONFLICT_RERERE_CACHE
+    Directory for a shared `git rerere` cache. If set, conflicts that someone
+    has already resolved and committed in a clone using the same cache are
+    resolved automatically with that recorded resolution.
 """
 
+import fnmatch
 import os
 import re
 import subprocess
+import tempfile
 from datetime import datetime
 from typing import Optional, Union
 from pathlib import Path
@@ -63,7 +83,7 @@ def run_command(
             err_msg = (result.stderr or "").strip()
             logger.error(f"[FAIL] Command failed: {command}\nError: {err_msg}")
             raise SubprocessRunError(
-                result.returncode, command, result.stdout, result.stderr
+                command, result.returncode, result.stdout, result.stderr
             )
         return result
 
@@ -216,68 +236,236 @@ def merge_source(
 
     run_command(f"git -C {dest} fetch local {fetch}")
 
+    enable_rerere(dest, dest.name)
+
     command = f"git -C {dest} merge --no-gpg-sign --no-edit FETCH_HEAD"
     result = run_command(command, check=False)
     if result.returncode:
-        unmerged_files = get_unmerged(dest)
-        if unmerged_files:
+        # A merge left in progress means conflicts, possibly all already
+        # resolved by rerere; anything else is a real failure
+        if merge_in_progress(dest):
             handle_merge_conflicts(source, ref, dest, dest.name)
         else:
             raise SubprocessRunError(
-                result.returncode, command, result.stdout, result.stderr
+                command, result.returncode, result.stdout, result.stderr
             )
 
     # Remove the added remote
     run_command(f"git -C {dest} remote remove local")
 
 
+CONFLICT_STRATEGIES = ("ours", "theirs", "union", "fail")
+DEFAULT_CONFLICT_RULES = "dependencies.yaml=ours,rose-stem=ours,CONTRIBUTORS.md=union"
+
+
+def parse_conflict_rules(rules: str) -> list[tuple[str, str]]:
+    """
+    Parse comma-separated `pattern=strategy` rules into (pattern, strategy) pairs
+    """
+
+    parsed = []
+    for item in rules.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        pattern, sep, strategy = item.rpartition("=")
+        strategy = strategy.strip()
+        if not sep or not pattern.strip() or strategy not in CONFLICT_STRATEGIES:
+            raise ValueError(
+                f"Invalid conflict rule '{item}': expected 'pattern=strategy' with "
+                f"strategy one of {', '.join(CONFLICT_STRATEGIES)}"
+            )
+        parsed.append((pattern.strip(), strategy))
+    return parsed
+
+
+def get_conflict_rules() -> list[tuple[str, str]]:
+    """
+    Build the conflict rules from CONFLICT_RULES and CONFLICT_IGNORES, falling back
+    to DEFAULT_CONFLICT_RULES if neither is set
+    """
+
+    rules = parse_conflict_rules(os.environ.get("CONFLICT_RULES", ""))
+    ignores = os.environ.get("CONFLICT_IGNORES", "")
+    rules += [(p.strip(), "ours") for p in ignores.split(",") if p.strip()]
+    return rules or parse_conflict_rules(DEFAULT_CONFLICT_RULES)
+
+
+def path_matches(path: str, pattern: str) -> bool:
+    """
+    Glob patterns match the whole path; plain patterns match the file itself or
+    anything below that directory
+    """
+
+    if any(c in pattern for c in "*?["):
+        return fnmatch.fnmatchcase(path, pattern)
+    pattern = pattern.rstrip("/")
+    return path == pattern or path.startswith(pattern + "/")
+
+
+def match_conflict_rule(path: str, rules: list[tuple[str, str]]) -> str:
+    """
+    Return the strategy of the first rule matching path, or "fail"
+    """
+
+    for pattern, strategy in rules:
+        if path_matches(path, pattern):
+            return strategy
+    return "fail"
+
+
+def run_git(loc: Path, *args: str) -> subprocess.CompletedProcess:
+    """
+    Run a git command with arguments passed as a list, so paths are never split
+    """
+
+    result = subprocess.run(
+        ["git", "-C", str(loc), *args], capture_output=True, text=True, check=False
+    )
+    if result.returncode:
+        raise SubprocessRunError(
+            f"git -C {loc} {' '.join(args)}",
+            result.returncode,
+            result.stdout,
+            result.stderr,
+        )
+    return result
+
+
+def get_unmerged_stages(loc: Path) -> dict[str, set[int]]:
+    """
+    Return the index stages present for each unmerged path:
+    1 = common ancestor, 2 = ours (merged so far), 3 = theirs (being merged)
+    """
+
+    stages: dict[str, set[int]] = {}
+    output = run_git(loc, "ls-files", "-u", "-z").stdout
+    for entry in output.split("\0"):
+        if not entry:
+            continue
+        info, path = entry.split("\t", 1)
+        stages.setdefault(path, set()).add(int(info.split()[2]))
+    return stages
+
+
+def resolve_conflict(loc: Path, path: str, stages: set[int], strategy: str) -> str:
+    """
+    Resolve one unmerged path with the given strategy and stage the result.
+    Returns a short description of what was done.
+    """
+
+    if strategy == "union":
+        if {2, 3} <= stages:
+            return union_merge(loc, path, stages)
+        # Only one side has the file (modify/delete): keep it
+        strategy = "ours" if 2 in stages else "theirs"
+
+    stage = 2 if strategy == "ours" else 3
+    if stage in stages:
+        run_git(loc, "checkout", f"--{strategy}", "--", path)
+        run_git(loc, "add", "-f", "--", path)
+        return f"kept {strategy}"
+    run_git(loc, "rm", "-q", "-f", "--", path)
+    return f"removed ({strategy} has no version)"
+
+
+def union_merge(loc: Path, path: str, stages: set[int]) -> str:
+    """
+    Merge both sides of path keeping the lines from each side of every conflict
+    """
+
+    with tempfile.TemporaryDirectory() as tmp:
+        files = {}
+        for stage, name in ((1, "base"), (2, "ours"), (3, "theirs")):
+            files[name] = Path(tmp) / name
+            content = b""
+            if stage in stages:
+                content = subprocess.run(
+                    ["git", "-C", str(loc), "show", f":{stage}:{path}"],
+                    capture_output=True,
+                    check=True,
+                ).stdout
+            files[name].write_bytes(content)
+        # Exit status is the number of conflicts (always 0 with --union), or
+        # negative (> 127 here) on error
+        merged = subprocess.run(
+            [
+                "git",
+                "merge-file",
+                "--union",
+                "-p",
+                str(files["ours"]),
+                str(files["base"]),
+                str(files["theirs"]),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if merged.returncode > 127:
+            raise SubprocessRunError(
+                "git merge-file --union", merged.returncode, "", merged.stderr
+            )
+    (loc / path).write_bytes(merged.stdout)
+    run_git(loc, "add", "-f", "--", path)
+    return "combined both sides"
+
+
 def handle_merge_conflicts(source: str, ref: str, loc: Path, dependency: str) -> None:
     """
-    If merge conflicts are in `rose-stem/` or `dependencies.yaml` then accept the
-    current changes and mark as resolved.
-    If others remain then raise an error
-    If CONFLICT_IGNORES environment variable is set, use that as a comma-separated list
-    of files/directories to ignore. If not set, use a default list below.
+    Resolve each conflicted file using the first matching conflict rule (see the
+    module docstring). Raise an error listing any files left unresolved, otherwise
+    commit the merge.
     """
 
-    # For suites, merge conflicts in these files/directories are unimportant so accept
-    # the current changes
-    ignores = os.environ.get(
-        "CONFLICT_IGNORES", "dependencies.yaml,rose-stem,CONTRIBUTORS.md"
-    ).split(",")
-    need_commit = False
-    for filepath in ignores:
-        full_path = loc / filepath
-        if not full_path.exists():
+    rules = get_conflict_rules()
+    unresolved = []
+    for path, stages in sorted(get_unmerged_stages(loc).items()):
+        strategy = match_conflict_rule(path, rules)
+        if strategy == "fail":
+            unresolved.append(path)
             continue
-        logger.warning(f"Ignoring merge conflicts in {filepath}")
-        run_command(f"git -C {loc} checkout --ours -- {filepath}")
-        run_command(f"git -C {loc} add -f {filepath}")
-        need_commit = True
+        action = resolve_conflict(loc, path, stages, strategy)
+        logger.warning(f"Resolved merge conflict in {path} ({strategy}): {action}")
 
-    # Check if there are any remaining merge conflicts
-    unmerged = get_unmerged(loc)
-    if unmerged:
-        files = "\n".join(f for f in unmerged)
+    if unresolved:
+        files = "\n".join(unresolved)
         raise RuntimeError(
             "\nA merge conflict has been identified while merging the following branch "
             f"into the {dependency} source:\n\nsource: {source}\nref: {ref}\n\n"
-            f"with conflicting files:{files}"
+            f"with conflicting files:\n{files}"
             "\n\nThese will need changing in the source branches to be useable together"
         )
 
-    # Need to commit the ignored conflict fixes
-    if need_commit:
-        run_command(f"git -C {loc} commit -m 'fix conflict'")
+    run_command(f"git -C {loc} commit --no-gpg-sign --no-edit")
 
 
-def get_unmerged(loc: Path) -> list[str]:
+def merge_in_progress(loc: Path) -> bool:
     """
-    Return list of unmerged files in a git clone
+    Return whether a merge has been started but not committed
     """
 
-    files = run_command(f"git -C {loc} --no-pager diff --name-only --diff-filter=U")
-    return files.stdout.split()
+    result = run_command(f"git -C {loc} rev-parse -q --verify MERGE_HEAD", check=False)
+    return result.returncode == 0
+
+
+def enable_rerere(loc: Path, dependency: str) -> None:
+    """
+    If CONFLICT_RERERE_CACHE is set, turn on git rerere in the clone with its
+    resolution cache shared at $CONFLICT_RERERE_CACHE/<dependency>
+    """
+
+    cache = os.environ.get("CONFLICT_RERERE_CACHE")
+    if not cache:
+        return
+    shared = Path(cache) / dependency
+    shared.mkdir(parents=True, exist_ok=True)
+    rr_cache = loc / ".git" / "rr-cache"
+    if not rr_cache.is_symlink():
+        if rr_cache.exists():
+            rmtree(rr_cache)
+        rr_cache.symlink_to(shared.resolve())
+    run_command(f"git -C {loc} config rerere.enabled true")
+    run_command(f"git -C {loc} config rerere.autoUpdate true")
 
 
 def check_existing(loc: Path) -> bool:

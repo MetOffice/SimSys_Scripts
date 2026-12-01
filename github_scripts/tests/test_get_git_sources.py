@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from ..get_git_sources import (
+    SubprocessRunError,
     validate_dependencies,
     determine_mirror_fetch,
     set_https,
@@ -22,6 +23,9 @@ from ..get_git_sources import (
     sync_repo,
     check_existing,
     merge_source,
+    get_conflict_rules,
+    match_conflict_rule,
+    run_command,
 )
 
 
@@ -263,3 +267,140 @@ def test_set_https():
     }
 
     assert set_https(input_dict) == output_dict
+
+
+def git(loc, *args):
+    return subprocess.run(
+        ["git", "-C", str(loc), *args], check=True, capture_output=True, text=True
+    ).stdout
+
+
+@pytest.fixture
+def conflicting_repos(tmp_path, monkeypatch):
+    """
+    A clone at "dest" and a branch "theirs" in "fork" that conflict on:
+      rose-stem/kgo.txt - deleted in dest, modified in fork (one-sided)
+      CONTRIBUTORS.md   - a different line added on each side
+      code.F90          - a different change on each side
+    """
+
+    for var in ("CONFLICT_RULES", "CONFLICT_IGNORES", "CONFLICT_RERERE_CACHE"):
+        monkeypatch.delenv(var, raising=False)
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Testing")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "Testing")
+
+    upstream = tmp_path / "upstream"
+    (upstream / "rose-stem").mkdir(parents=True)
+    git(upstream, "init", "-q", "-b", "main")
+    (upstream / "rose-stem" / "kgo.txt").write_text("kgo\n")
+    (upstream / "CONTRIBUTORS.md").write_text("alice\n")
+    (upstream / "code.F90").write_text("x = 1\n")
+    git(upstream, "add", ".")
+    git(upstream, "commit", "-q", "-m", "base")
+
+    fork = tmp_path / "fork"
+    git(tmp_path, "clone", "-q", str(upstream), str(fork))
+    git(fork, "switch", "-q", "-c", "theirs")
+    (fork / "rose-stem" / "kgo.txt").write_text("new kgo\n")
+    (fork / "CONTRIBUTORS.md").write_text("alice\ncarol\n")
+    (fork / "code.F90").write_text("x = 3\n")
+    git(fork, "commit", "-q", "-am", "theirs")
+
+    git(upstream, "rm", "-q", "rose-stem/kgo.txt")
+    (upstream / "CONTRIBUTORS.md").write_text("alice\nbob\n")
+    (upstream / "code.F90").write_text("x = 2\n")
+    git(upstream, "commit", "-q", "-am", "ours")
+
+    def make_dest(name="dest"):
+        # The clone directory name is the dependency name, which keys the
+        # shared rerere cache, so clones go in separate parents
+        dest = tmp_path / name / "lfric_apps"
+        dest.parent.mkdir()
+        git(tmp_path, "clone", "-q", str(upstream), str(dest))
+        return dest
+
+    return make_dest, fork
+
+
+def test_conflict_rules(monkeypatch):
+    """
+    Test rule parsing and matching
+    """
+
+    monkeypatch.delenv("CONFLICT_IGNORES", raising=False)
+    monkeypatch.delenv("CONFLICT_RULES", raising=False)
+    rules = get_conflict_rules()
+    assert match_conflict_rule("rose-stem/site/kgo.txt", rules) == "ours"
+    assert match_conflict_rule("CONTRIBUTORS.md", rules) == "union"
+    assert match_conflict_rule("rose-stemmed/file", rules) == "fail"
+
+    monkeypatch.setenv("CONFLICT_RULES", "*/versions.py=theirs, rose-stem/app=fail")
+    monkeypatch.setenv("CONFLICT_IGNORES", "rose-stem")
+    rules = get_conflict_rules()
+    assert match_conflict_rule("science/a/rose-meta/b/versions.py", rules) == "theirs"
+    assert match_conflict_rule("versions.py", rules) == "fail"
+    # First matching rule wins, CONFLICT_IGNORES come after CONFLICT_RULES
+    assert match_conflict_rule("rose-stem/app/x.conf", rules) == "fail"
+    assert match_conflict_rule("rose-stem/site/kgo.txt", rules) == "ours"
+
+    for bad in ("rose-stem", "rose-stem=newest", "=ours"):
+        monkeypatch.setenv("CONFLICT_RULES", bad)
+        with pytest.raises(ValueError):
+            get_conflict_rules()
+
+
+def test_merge_resolves_with_rules(conflicting_repos, monkeypatch):
+    """
+    One-sided files under an "ours" path no longer crash, union keeps both sides
+    and unmatched conflicts are still reported
+    """
+
+    make_dest, fork = conflicting_repos
+
+    dest = make_dest("unresolved")
+    with pytest.raises(RuntimeError, match="code.F90"):
+        merge_source(fork, "theirs", dest)
+
+    monkeypatch.setenv(
+        "CONFLICT_RULES", "code.F90=theirs,rose-stem=ours,CONTRIBUTORS.md=union"
+    )
+    dest = make_dest()
+    assert merge_source(fork, "theirs", dest) is None
+    assert not (dest / "rose-stem" / "kgo.txt").exists()
+    assert (dest / "CONTRIBUTORS.md").read_text() == "alice\nbob\ncarol\n"
+    assert (dest / "code.F90").read_text() == "x = 3\n"
+    assert git(dest, "status", "--porcelain") == ""
+    assert len(git(dest, "log", "-1", "--format=%P").split()) == 2
+
+
+def test_merge_reuses_shared_rerere(conflicting_repos, tmp_path, monkeypatch):
+    """
+    A resolution committed in one clone is reused by another sharing the cache
+    """
+
+    make_dest, fork = conflicting_repos
+    monkeypatch.setenv("CONFLICT_RERERE_CACHE", str(tmp_path / "rerere"))
+
+    first = make_dest("first")
+    with pytest.raises(RuntimeError, match="code.F90"):
+        merge_source(fork, "theirs", first)
+    (first / "code.F90").write_text("x = 5\n")
+    git(first, "add", "code.F90")
+    git(first, "commit", "-q", "--no-edit")
+
+    second = make_dest("second")
+    assert merge_source(fork, "theirs", second) is None
+    assert (second / "code.F90").read_text() == "x = 5\n"
+
+
+def test_subprocess_run_error_order():
+    """
+    The failing command and its return code are reported the right way round
+    """
+
+    command = "git -C /does/not/exist status"
+    with pytest.raises(SubprocessRunError) as err:
+        run_command(command)
+    assert err.value.command == command
+    assert err.value.returncode == 128
