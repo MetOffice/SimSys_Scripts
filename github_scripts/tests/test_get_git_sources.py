@@ -359,8 +359,12 @@ def test_merge_resolves_with_rules(conflicting_repos, monkeypatch):
     make_dest, fork = conflicting_repos
 
     dest = make_dest("unresolved")
-    with pytest.raises(RuntimeError, match="code.F90"):
+    with pytest.raises(RuntimeError, match="code.F90") as err:
         merge_source(fork, "theirs", dest)
+    message = str(err.value)
+    assert "changed by an earlier branch and by theirs" in message
+    assert "earlier change: ours" in message
+    assert "Drop the branch" in message
 
     monkeypatch.setenv(
         "CONFLICT_RULES", "code.F90=theirs,rose-stem=ours,CONTRIBUTORS.md=union"

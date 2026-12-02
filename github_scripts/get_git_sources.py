@@ -418,25 +418,110 @@ def handle_merge_conflicts(source: str, ref: str, loc: Path, dependency: str) ->
     """
 
     rules = get_conflict_rules()
-    unresolved = []
+    unresolved = {}
     for path, stages in sorted(get_unmerged_stages(loc).items()):
         strategy = match_conflict_rule(path, rules)
         if strategy == "fail":
-            unresolved.append(path)
+            unresolved[path] = stages
             continue
         action = resolve_conflict(loc, path, stages, strategy)
         logger.warning(f"Resolved merge conflict in {path} ({strategy}): {action}")
 
     if unresolved:
-        files = "\n".join(unresolved)
-        raise RuntimeError(
-            "\nA merge conflict has been identified while merging the following branch "
-            f"into the {dependency} source:\n\nsource: {source}\nref: {ref}\n\n"
-            f"with conflicting files:\n{files}"
-            "\n\nThese will need changing in the source branches to be useable together"
-        )
+        raise RuntimeError(conflict_report(source, ref, loc, dependency, unresolved))
 
     run_command(f"git -C {loc} commit --no-gpg-sign --no-edit")
+
+
+def describe_conflict(stages: set[int], ref: str) -> str:
+    """
+    Describe a conflict from the index stages present for the path
+    """
+
+    if 2 not in stages:
+        return f"deleted by an earlier branch, modified in {ref}"
+    if 3 not in stages:
+        return f"modified by an earlier branch, deleted in {ref}"
+    if 1 not in stages:
+        return f"added by an earlier branch and by {ref}"
+    return f"changed by an earlier branch and by {ref}"
+
+
+def earlier_changes(loc: Path, path: str) -> list[str]:
+    """
+    Return the subjects of commits already merged into the source (not in the
+    branch being merged) that changed path; merges of earlier dependencies.yaml
+    entries read "Merge branch '<ref>' of <source>". Best effort only.
+    """
+
+    try:
+        output = run_git(
+            loc,
+            "log",
+            "--first-parent",
+            "--format=%s",
+            "HEAD",
+            "^MERGE_HEAD",
+            "--",
+            path,
+        ).stdout
+    except SubprocessRunError:
+        return []
+    return list(dict.fromkeys(line for line in output.splitlines() if line))[:3]
+
+
+def conflict_report(
+    source: str, ref: str, loc: Path, dependency: str, unresolved: dict[str, set[int]]
+) -> str:
+    """
+    Build the error message for unresolved conflicts, with options to fix them
+    """
+
+    owner = re.split("[:/]", str(source).rstrip("/"))
+    owner = owner[-2] if len(owner) >= 2 else str(source)
+    lines = [
+        "",
+        (
+            "A merge conflict has been identified while merging the following branch "
+            f"into the {dependency} source:"
+        ),
+        "",
+        f"source: {source}",
+        f"ref: {ref}",
+        "",
+        "with conflicting files:",
+    ]
+    for path, stages in unresolved.items():
+        lines.append(f"  {path}")
+        lines.append(f"      {describe_conflict(stages, ref)}")
+        for subject in earlier_changes(loc, path):
+            lines.append(f"      earlier change: {subject}")
+    lines += [
+        "",
+        (
+            "These will need changing in the source branches to be usable together. "
+            "Options:"
+        ),
+        (
+            f"  1. Drop the branch: if {ref} is not needed for this run, remove or "
+            f"comment out its entry under '{dependency}' in dependencies.yaml."
+        ),
+        (
+            f"  2. Ask the branch owner ({owner}) to resolve it, e.g. by rebasing "
+            f"{ref} onto the same release as the first entry, or by merging in the "
+            "earlier branch it conflicts with (see 'earlier change' above)."
+        ),
+        (
+            "  3. Create a resolution branch: start from the first entry's ref, merge "
+            "the entries above and this one, fix the files above, push it and use it "
+            "in place of this entry."
+        ),
+        (
+            "  4. If keeping one side is acceptable (e.g. housekeeping files), add a "
+            "rule such as '<path>=ours' to CONFLICT_RULES."
+        ),
+    ]
+    return "\n".join(lines)
 
 
 def merge_in_progress(loc: Path) -> bool:
