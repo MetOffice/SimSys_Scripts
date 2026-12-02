@@ -408,3 +408,65 @@ def test_subprocess_run_error_order():
         run_command(command)
     assert err.value.command == command
     assert err.value.returncode == 128
+
+
+@pytest.fixture
+def release_repos(tmp_path, monkeypatch):
+    """
+    An upstream with releases 2026.07.0 < 2026.07.1 < 2026.07.3 and branches:
+      same  - from 2026.07.1
+      older - from 2026.07.0
+      newer - from 2026.07.1 with 2026.07.3 merged in
+    and a function making an lfric_apps clone at 2026.07.1
+    """
+
+    monkeypatch.delenv("RELEASE_CHECK", raising=False)
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Testing")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "Testing")
+
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    git(upstream, "init", "-q", "-b", "main")
+    for tag in ("2026.07.0", "2026.07.1", "2026.07.3"):
+        (upstream / f"{tag}.txt").write_text(tag)
+        git(upstream, "add", ".")
+        git(upstream, "commit", "-q", "-m", tag)
+        git(upstream, "tag", tag)
+    for branch, start in (("same", "2026.07.1"), ("older", "2026.07.0")):
+        git(upstream, "switch", "-q", "-c", branch, start)
+        (upstream / f"{branch}.txt").write_text(branch)
+        git(upstream, "add", ".")
+        git(upstream, "commit", "-q", "-m", branch)
+    git(upstream, "switch", "-q", "-c", "newer", "same")
+    git(upstream, "merge", "-q", "--no-edit", "2026.07.3")
+    git(upstream, "switch", "-q", "main")
+
+    def make_dest(name):
+        dest = tmp_path / name / "lfric_apps"
+        dest.parent.mkdir()
+        git(tmp_path, "clone", "-q", str(upstream), str(dest))
+        git(dest, "checkout", "-q", "2026.07.1")
+        return dest
+
+    return make_dest, upstream
+
+
+def test_merge_checks_release(release_repos, monkeypatch):
+    """
+    Branches based on an older or newer release than the base are rejected
+    """
+
+    make_dest, upstream = release_repos
+
+    assert merge_source(upstream, "same", make_dest("same")) is None
+    for branch, relation in (("older", "an older"), ("newer", "a newer")):
+        dest = make_dest(branch)
+        with pytest.raises(RuntimeError, match=f"based on {relation} lfric_apps"):
+            merge_source(upstream, branch, dest)
+        # Nothing merged and the temporary remote removed
+        assert not (dest / f"{branch}.txt").exists()
+        assert "local" not in git(dest, "remote")
+
+    monkeypatch.setenv("RELEASE_CHECK", "")
+    assert merge_source(upstream, "older", make_dest("disabled")) is None

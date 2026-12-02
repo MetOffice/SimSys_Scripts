@@ -27,6 +27,10 @@ CONFLICT_RERERE_CACHE
     Directory for a shared `git rerere` cache. If set, conflicts that someone
     has already resolved and committed in a clone using the same cache are
     resolved automatically with that recorded resolution.
+
+Before merging, branches of the dependencies listed in RELEASE_CHECK
+(comma-separated, default lfric_apps, empty to disable) must be based on the
+same release (newest YYYY.MM.N tag they contain) as the source merged so far.
 """
 
 import fnmatch
@@ -236,6 +240,12 @@ def merge_source(
 
     run_command(f"git -C {dest} fetch local {fetch}")
 
+    try:
+        check_release(source, ref, dest)
+    except RuntimeError:
+        run_command(f"git -C {dest} remote remove local")
+        raise
+
     enable_rerere(dest, dest.name)
 
     command = f"git -C {dest} merge --no-gpg-sign --no-edit FETCH_HEAD"
@@ -256,6 +266,86 @@ def merge_source(
 
 CONFLICT_STRATEGIES = ("ours", "theirs", "union", "fail")
 DEFAULT_CONFLICT_RULES = "dependencies.yaml=ours,rose-stem=ours,CONTRIBUTORS.md=union"
+DEFAULT_RELEASE_CHECK = "lfric_apps"
+RELEASE_TAG = re.compile(r"^\d{4}\.\d{2}\.\d+$")
+
+
+def release_key(tag: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in tag.split("."))
+
+
+def newest_release(loc: Path, rev: str) -> Optional[str]:
+    """
+    Return the newest release tag (YYYY.MM.N) contained in rev, or None
+    """
+
+    tags = run_git(loc, "tag", "--merged", rev).stdout.split()
+    releases = [t for t in tags if RELEASE_TAG.match(t)]
+    if not releases:
+        return None
+    return max(releases, key=release_key)
+
+
+def check_release(source: str, ref: str, dest: Path) -> None:
+    """
+    For dependencies listed in RELEASE_CHECK (default lfric_apps; empty to
+    disable), raise an error if the fetched branch (FETCH_HEAD) is based on a
+    different release, older or newer, than the source merged so far (HEAD).
+    """
+
+    checked = os.environ.get("RELEASE_CHECK", DEFAULT_RELEASE_CHECK).split(",")
+    if dest.name not in [c.strip() for c in checked]:
+        return
+
+    # Release tags are not fetched with a single ref, so get them from the
+    # repository the base was cloned from
+    fetched = run_git(dest, "rev-parse", "FETCH_HEAD").stdout.strip()
+    run_command(
+        f"git -C {dest} fetch -q --no-tags --no-write-fetch-head origin "
+        "+refs/tags/*:refs/tags/*",
+        check=False,
+    )
+    base = newest_release(dest, "HEAD")
+    branch = newest_release(dest, fetched)
+    if base is None or branch is None:
+        logger.warning(
+            f"Cannot determine the release of {ref} or of the {dest.name} base; "
+            "skipping the release check"
+        )
+        return
+    if base == branch:
+        return
+
+    relation = "an older" if release_key(branch) < release_key(base) else "a newer"
+    raise RuntimeError(
+        "\n".join(
+            [
+                "",
+                (
+                    f"The following branch is based on {relation} {dest.name} release "
+                    "than the base:"
+                ),
+                "",
+                f"source: {source}",
+                f"ref: {ref}",
+                f"branch release: {branch}",
+                f"base release: {base}",
+                "",
+                (
+                    "All branches must be based on the same release as the first "
+                    "entry. Options:"
+                ),
+                (
+                    f"  1. Remove the branch: remove or comment out its entry under "
+                    f"'{dest.name}' in dependencies.yaml."
+                ),
+                (
+                    f"  2. Rebase it: ask the branch owner to rebase {ref} onto {base}, "
+                    "or use a version of the branch that is based on it."
+                ),
+            ]
+        )
+    )
 
 
 def parse_conflict_rules(rules: str) -> list[tuple[str, str]]:
