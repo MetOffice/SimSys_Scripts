@@ -35,8 +35,13 @@ Conflict resolution is modelled on the get_git_sources.py used by the suite:
 Each setting is taken from the command line, then the environment, then
 [env] in the rose-app.conf of the app containing the dependencies file.
 
-Exit status: 0 if the extract would succeed with no base drift, 1 if it would
-fail or a branch has drifted onto newer upstream code, 2 on usage/git errors.
+Branches of the dependencies in --release-check (default: RELEASE_CHECK, else
+lfric_apps) must be based on the same release as the first entry, as enforced
+by get_git_sources.py; a branch on an older or newer release fails its merge
+step. Drift in other dependencies is reported as a warning.
+
+Exit status: 0 if the extract would succeed, 1 if it would fail, 2 on
+usage/git errors.
 """
 
 from __future__ import annotations
@@ -368,13 +373,14 @@ class Drift:
     branch_release: str | None
     upstream_ahead: int
     behind: int
-    status: str  # ok | ahead | behind | unrelated
+    status: str  # ok | minor | behind | ahead | older | unrelated
 
 
 @dataclass
 class StepResult:
     entry: str
-    outcome: str  # clean | auto-resolved | fail-conflict | fail-ours | error
+    # clean | auto-resolved | fail-conflict | fail-ours | fail-release | error
+    outcome: str
     conflicts: dict[str, list[str]] = field(default_factory=dict)
     auto_resolved: list[str] = field(default_factory=list)
     missing_ours: list[str] = field(default_factory=list)
@@ -538,8 +544,15 @@ def check_drift(
         and branch_release
         and version_key(branch_release) > version_key(base_release)
     )
+    older_release = bool(
+        base_release
+        and branch_release
+        and version_key(branch_release) < version_key(base_release)
+    )
     if newer_release or ahead > threshold:
         status = "ahead"
+    elif older_release:
+        status = "older"
     elif ahead:
         status = "minor"
     elif behind:
@@ -680,9 +693,11 @@ def print_repo_report(name: str, rep: dict, max_files: int) -> None:
                 f"ok ({d['upstream_ahead']} upstream commits past "
                 f"base, still {d['branch_release']})"
             ),
-            "behind": (
-                f"older base ({d['branch_release']}, {d['behind']} commits behind base)"
+            "older": (
+                f"OLDER RELEASE: based on {d['branch_release']}, base is "
+                f"{d['base_release']}"
             ),
+            "behind": f"ok ({d['behind']} commits behind base, same release)",
             "unrelated": "UNRELATED history to base",
         }[d["status"]]
         print(f"  {label:<55} {flag}")
@@ -769,14 +784,22 @@ def summarise(report: dict) -> int:
         if rep.get("error") and not first_failure:
             first_failure = (name, rep["base"]["label"], rep["error"])
         for step in rep.get("steps", []):
-            if (
-                step["outcome"] in ("fail-conflict", "fail-ours", "error")
-                and not first_failure
-            ):
+            if StepResult(**step).failed and not first_failure:
                 first_failure = (name, step["entry"], step["outcome"])
+        mismatched = {
+            s["entry"] for s in rep.get("steps", []) if s["outcome"] == "fail-release"
+        }
         for label, d in rep.get("drift", {}).items():
-            if d and d["status"] in ("ahead", "unrelated"):
-                drifted.append(f"{name} {label}")
+            if label in mismatched:
+                drifted.append(
+                    f"Release mismatch: {name} {label} is on {d['branch_release']}, "
+                    f"base is {d['base_release']} - remove it or rebase it."
+                )
+            elif d and d["status"] in ("ahead", "older", "unrelated"):
+                drifted.append(
+                    f"Warning, base drift: {name} {label} - rebase onto the base "
+                    "release."
+                )
 
     print(f"\n{'=' * 78}\nSummary\n{'=' * 78}")
     if first_failure:
@@ -790,11 +813,11 @@ def summarise(report: dict) -> int:
             "the conflict resolver."
         )
     for item in drifted:
-        print(f"Base drift: {item} - rebase onto the base release.")
+        print(item)
     if tool_errors:
         print(f"Check incomplete for: {', '.join(tool_errors)}")
         return 2
-    return 1 if first_failure or drifted else 0
+    return 1 if first_failure else 0
 
 
 # -----------------------------------------------------------------------------
@@ -899,6 +922,22 @@ def check_repository(
                 "unresolved": unresolved,
                 "failures": failures,
             }
+
+    if name in args.release_check:
+        for step in rep["steps"]:
+            d = rep["drift"].get(step["entry"])
+            if (
+                d
+                and d["base_release"]
+                and d["branch_release"]
+                and (d["base_release"] != d["branch_release"])
+            ):
+                step["outcome"] = "fail-release"
+                step["message"] = (
+                    f"based on release {d['branch_release']}, base is "
+                    f"{d['base_release']}: remove the branch or rebase it onto "
+                    f"{d['base_release']}"
+                )
     return rep
 
 
@@ -960,6 +999,12 @@ def parse_args(argv=None):
         help="regex for release tags (default: %(default)s)",
     )
     parser.add_argument(
+        "--release-check",
+        default=os.environ.get("RELEASE_CHECK", "lfric_apps"),
+        help="comma-separated dependencies whose branches must be on the base "
+        "release (default: %(default)s)",
+    )
+    parser.add_argument(
         "--drift-threshold",
         type=int,
         default=20,
@@ -994,6 +1039,7 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    args.release_check = [r.strip() for r in args.release_check.split(",")]
     if args.dependencies.is_dir():
         args.dependencies = args.dependencies / "dependencies.yaml"
     try:

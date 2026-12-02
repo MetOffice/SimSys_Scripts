@@ -23,14 +23,16 @@ def git(loc, *args):
 def upstream(tmp_path, monkeypatch):
     """
     A repository with release tags and branches:
+      2026.07.0 - older release
       2026.07.1 - base release
       2026.07.3 - main: changes a.F90, deletes rose-stem/old.txt
       drift     - from 2026.07.1 with main (2026.07.3) merged in
       rs        - from 2026.07.1: changes a.F90 and rose-stem/old.txt
       clean     - from 2026.07.1: adds a new file
+      older     - from 2026.07.0: adds a new file
     """
 
-    for var in ("CONFLICT_RULES", "CONFLICT_IGNORES"):
+    for var in ("CONFLICT_RULES", "CONFLICT_IGNORES", "RELEASE_CHECK"):
         monkeypatch.delenv(var, raising=False)
     for role in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{role}_NAME", "Testing")
@@ -39,6 +41,10 @@ def upstream(tmp_path, monkeypatch):
     repo = tmp_path / "upstream"
     (repo / "rose-stem").mkdir(parents=True)
     git(repo, "init", "-q", "-b", "main")
+    (repo / "README").write_text("old release\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "older")
+    git(repo, "tag", "2026.07.0")
     (repo / "a.F90").write_text("1\n2\n3\n")
     (repo / "rose-stem" / "old.txt").write_text("old\n")
     git(repo, "add", ".")
@@ -65,6 +71,11 @@ def upstream(tmp_path, monkeypatch):
     (repo / "new.F90").write_text("new\n")
     git(repo, "add", ".")
     git(repo, "commit", "-q", "-m", "clean")
+
+    git(repo, "switch", "-q", "-c", "older", "2026.07.0")
+    (repo / "old.F90").write_text("old\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "older branch")
     git(repo, "switch", "-q", "main")
     return repo
 
@@ -137,3 +148,21 @@ def test_rules_resolve_one_sided_files(tmp_path, upstream):
     assert failed["auto_resolved"] == ["rose-stem/old.txt"]
     assert failed["conflicts"] == {"code": ["a.F90"]}
     assert [n for row in rep["pairwise"].values() for n in row.values()] == [1, 1]
+
+
+def test_release_check(tmp_path, upstream):
+    """
+    Branches on an older or newer release fail when the repository is release
+    checked, and are only a warning otherwise
+    """
+
+    refs = ["older", "drift", "clean"]
+    status, rep = check(tmp_path, upstream, refs, "--release-check", "repo")
+    assert status == 1
+    assert [d["status"] for d in rep["drift"].values()] == ["older", "ahead", "ok"]
+    outcomes = [s["outcome"] for s in rep["steps"]]
+    assert outcomes == ["fail-release", "fail-release", "clean"]
+
+    status, rep = check(tmp_path, upstream, ["older", "clean"], "--no-fetch")
+    assert status == 0
+    assert [s["outcome"] for s in rep["steps"]] == ["clean", "clean"]
