@@ -28,9 +28,16 @@ CONFLICT_RERERE_CACHE
     has already resolved and committed in a clone using the same cache are
     resolved automatically with that recorded resolution.
 
-Before merging, branches of the dependencies listed in RELEASE_CHECK
-(comma-separated, default lfric_apps, empty to disable) must be based on the
-same release (newest YYYY.MM.N tag they contain) as the first entry.
+Before merging, the release (newest YYYY.MM.N tag contained) of each branch of
+the dependencies listed in RELEASE_CHECK (comma-separated, default lfric_apps,
+empty to disable) is compared with the first entry's. A branch containing a
+newer release, or based on a release from an older year and month, is
+rejected; one on an older patch release of the same year and month is merged
+with a warning.
+
+With the local mirrors, a fork's ref is fetched as <user>/<ref> (branches) and,
+if not found, as the tag refs/tags/<ref>, as the mirrors keep fork tags
+without the user.
 
 clone_and_merge() fetches every branch and checks its release before merging
 any, then leaves out branches that cannot be fetched, are on a different
@@ -169,7 +176,11 @@ class MergeProblemsError(RuntimeError):
 
 
 def clone_and_merge(
-    opts: Union[list, dict], loc: Path, use_mirrors: bool, mirror_loc: Path
+    opts: Union[list, dict],
+    loc: Path,
+    use_mirrors: bool,
+    mirror_loc: Path,
+    warnings: list[str] | None = None,
 ) -> list[dict[str, str]]:
     """
     Wrapper script for calling get_source and merge_source for a single dependency
@@ -184,6 +195,8 @@ def clone_and_merge(
     loc: path to location to clone to
     use_mirrors: bool, use local git mirrors if true
     mirror_loc: path to local git mirrors
+    warnings: if given, warnings that do not stop the merge (branches on an
+        older patch release) are appended to it as well as logged
 
     Returns the entries with each ref replaced by the commit merged, except a
     first entry synced from a local working copy, which is kept as it is.
@@ -215,10 +228,15 @@ def clone_and_merge(
         fetch_release_tags(loc)
         for i, sha in list(fetched.items()):
             try:
-                check_release(later[i]["source"], later[i]["ref"], loc, sha)
+                warning = check_release(later[i]["source"], later[i]["ref"], loc, sha)
             except ReleaseMismatchError as err:
                 problems.append(str(err).strip("\n"))
                 del fetched[i]
+                continue
+            if warning:
+                logger.warning(warning)
+                if warnings is not None:
+                    warnings.append(warning)
 
     # For all other sources, attempt to merge into the first
     for i, values in enumerate(later):
@@ -255,6 +273,7 @@ def fetch_failure(values: dict, err: SubprocessRunError) -> str:
             f"ref: {values['ref']}",
             "",
             f"git reported: {reason[0] if reason else err.returncode}",
+            *[line for line in lines if line.startswith("(also tried")],
             (
                 "Check the source and ref in dependencies.yaml, and that you can "
                 "access the repository."
@@ -337,7 +356,22 @@ def fetch_from_local_remote(
     # Remove a remote left behind by an interrupted run
     run_command(f"git -C {dest} remote remove local", check=False)
     run_command(f"git -C {dest} remote add local {remote_path}")
-    run_command(f"git -C {dest} fetch local {fetch}")
+
+    command = f"git -C {dest} fetch local {fetch}"
+    result = run_command(command, check=False)
+    if result.returncode and fetch != ref:
+        # The mirrors keep fork branches as <user>/<branch> but fork tags
+        # without the user, as refs/tags/<tag>, so try the ref as a tag
+        tag = run_command(f"git -C {dest} fetch local refs/tags/{ref}", check=False)
+        if not tag.returncode:
+            logger.info(f"{fetch} is not in the mirror; using the tag {ref}")
+            result = tag
+    if result.returncode:
+        stderr = result.stderr
+        if fetch != ref:
+            stderr = f"{stderr}\n(also tried the tag refs/tags/{ref})"
+        logger.error(f"[FAIL] Command failed: {command}")
+        raise SubprocessRunError(command, result.returncode, result.stdout, stderr)
     return run_git(dest, "rev-parse", "FETCH_HEAD^{commit}").stdout.strip()
 
 
@@ -450,11 +484,15 @@ def fetch_release_tags(dest: Path) -> None:
         )
 
 
-def check_release(source: str, ref: str, dest: Path, rev: str) -> None:
+def check_release(source: str, ref: str, dest: Path, rev: str) -> str | None:
     """
-    Raise ReleaseMismatchError if commit rev of the branch is based on a
-    different release, older or newer, than the source merged so far (HEAD).
-    Call fetch_release_tags first.
+    Check the release that commit rev of the branch is based on against the
+    source merged so far (HEAD). Call fetch_release_tags first.
+
+    Raises ReleaseMismatchError if the branch contains a newer release, which
+    would bring newer upstream changes into the base, or is based on a release
+    from an older year and month. Returns a warning if it is only on an older
+    patch release (same YYYY.MM), which usually merges cleanly; else None.
     """
 
     base = newest_release(dest, "HEAD")
@@ -464,11 +502,19 @@ def check_release(source: str, ref: str, dest: Path, rev: str) -> None:
             f"Cannot determine the release of {ref} or of the {dest.name} base; "
             "skipping the release check"
         )
-        return
+        return None
     if base == branch:
-        return
+        return None
 
-    relation = "an older" if release_key(branch) < release_key(base) else "a newer"
+    older = release_key(branch) < release_key(base)
+    if older and release_key(branch)[:2] == release_key(base)[:2]:
+        return (
+            f"{dest.name} {ref} ({source}) is based on the older patch release "
+            f"{branch}; the base is {base}. It is merged, but rebasing it onto "
+            f"{base} is recommended."
+        )
+
+    relation = "an older" if older else "a newer"
     raise ReleaseMismatchError(
         "\n".join(
             [

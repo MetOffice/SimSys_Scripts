@@ -419,10 +419,12 @@ def test_subprocess_run_error_order():
 @pytest.fixture
 def release_repos(tmp_path, monkeypatch):
     """
-    An upstream with releases 2026.07.0 < 2026.07.1 < 2026.07.3 and branches:
-      same  - from 2026.07.1
-      older - from 2026.07.0
-      newer - from 2026.07.1 with 2026.07.3 merged in
+    An upstream with releases 2026.03.0 < 2026.07.0 < 2026.07.1 < 2026.07.3 and
+    branches:
+      same        - from 2026.07.1
+      older       - from 2026.03.0 (older year and month)
+      older_patch - from 2026.07.0 (older patch release)
+      newer       - from 2026.07.1 with 2026.07.3 merged in
     and a function making an lfric_apps clone at 2026.07.1
     """
 
@@ -434,12 +436,16 @@ def release_repos(tmp_path, monkeypatch):
     upstream = tmp_path / "upstream"
     upstream.mkdir()
     git(upstream, "init", "-q", "-b", "main")
-    for tag in ("2026.07.0", "2026.07.1", "2026.07.3"):
+    for tag in ("2026.03.0", "2026.07.0", "2026.07.1", "2026.07.3"):
         (upstream / f"{tag}.txt").write_text(tag)
         git(upstream, "add", ".")
         git(upstream, "commit", "-q", "-m", tag)
         git(upstream, "tag", tag)
-    for branch, start in (("same", "2026.07.1"), ("older", "2026.07.0")):
+    for branch, start in (
+        ("same", "2026.07.1"),
+        ("older", "2026.03.0"),
+        ("older_patch", "2026.07.0"),
+    ):
         git(upstream, "switch", "-q", "-c", branch, start)
         (upstream / f"{branch}.txt").write_text(branch)
         git(upstream, "add", ".")
@@ -495,6 +501,14 @@ def test_merge_checks_release(release_repos, tmp_path, monkeypatch):
     assert not (dest / "newer.txt").exists()
     assert (dest / "same.txt").exists()
     assert "local" not in git(dest, "remote")
+
+    # An older patch release of the same year and month only warns
+    dest = tmp_path / "patch" / "lfric_apps"
+    warnings = []
+    clone_and_merge(deps(upstream, "older_patch"), dest, False, Path(""), warnings)
+    assert (dest / "older_patch.txt").exists()
+    assert len(warnings) == 1
+    assert "older patch release 2026.07.0; the base is 2026.07.1" in warnings[0]
 
     monkeypatch.setenv("RELEASE_CHECK", "")
     dest = tmp_path / "disabled" / "lfric_apps"
@@ -567,11 +581,54 @@ def test_merge_sources_check_and_pin(release_repos, tmp_path):
     assert "Merge check FAILED for: lfric_apps" in result.stderr
     assert not pin.exists()
 
-    result = check("same")
+    result = check("older_patch", "same")
     assert result.returncode == 0, result.stderr
     assert "Merge check passed" in result.stdout
+    assert "Warnings:" in result.stderr
+    assert "older patch release 2026.07.0" in result.stderr
+
+    result = check("same")
+    assert result.returncode == 0, result.stderr
     pinned = yaml.safe_load(pin.read_text())["lfric_apps"]
     assert pinned == [
         {"source": str(upstream), "ref": "2026.07.1"},
         {"source": str(upstream), "ref": git(upstream, "rev-parse", "same").strip()},
     ]
+
+
+def test_merge_fork_tag_from_mirror(release_repos, tmp_path):
+    """
+    With the mirrors, fork branches are fetched as <user>/<branch> and fork
+    tags, which the mirrors keep without the user, as refs/tags/<tag>
+    """
+
+    _, upstream = release_repos
+    git(upstream, "tag", "fork_tag", "same")
+    git(upstream, "branch", "fork_branch", "older_patch")
+
+    # Lay the mirror out as the Met Office mirrors are
+    mirror_loc = tmp_path / "mirrors"
+    mirror = mirror_loc / "MetOffice" / "lfric_apps.git"
+    git(tmp_path, "clone", "-q", "--bare", str(upstream), str(mirror))
+    git(mirror, "update-ref", "refs/remotes/someone/fork_branch", "fork_branch")
+    git(mirror, "branch", "-D", "fork_branch")
+
+    fork = "git@github.com:someone/lfric_apps.git"
+    opts = [
+        {"source": "git@github.com:MetOffice/lfric_apps.git", "ref": "2026.07.1"},
+        {"source": fork, "ref": "fork_tag"},
+        {"source": fork, "ref": "fork_branch"},
+    ]
+    dest = tmp_path / "mirrored" / "lfric_apps"
+    pinned = clone_and_merge(opts, dest, True, mirror_loc)
+    assert (dest / "same.txt").exists()
+    assert (dest / "older_patch.txt").exists()
+    assert pinned[1]["ref"] == git(upstream, "rev-parse", "same").strip()
+
+    # A ref that is neither says both were tried
+    opts[1]["ref"] = "no_such_ref"
+    dest = tmp_path / "missing" / "lfric_apps"
+    with pytest.raises(MergeProblemsError) as err:
+        clone_and_merge(opts[:2], dest, True, mirror_loc)
+    assert "someone/no_such_ref" in str(err.value)
+    assert "(also tried the tag refs/tags/no_such_ref)" in str(err.value)

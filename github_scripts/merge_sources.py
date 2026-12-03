@@ -118,11 +118,14 @@ def merge_all(args) -> int:
         dependencies = set_https(dependencies)
 
     problems = []
+    warnings = []
     pinned = {}
     for dependency, sources in dependencies.items():
         dest = args.path / dependency
         try:
-            merged = clone_and_merge(sources, dest, args.mirrors, args.mirror_loc)
+            merged = clone_and_merge(
+                sources, dest, args.mirrors, args.mirror_loc, warnings
+            )
         except MergeProblemsError as err:
             problems.append(err)
             continue
@@ -136,6 +139,13 @@ def merge_all(args) -> int:
 
     if problems:
         print("\n".join(str(p) for p in problems), file=sys.stderr)
+    if warnings:
+        print(
+            "\nWarnings:\n" + "\n".join(f"  - {w}" for w in warnings),
+            file=sys.stderr,
+        )
+
+    if problems:
         print(
             f"\nMerge {'check' if args.check else 'of sources'} FAILED for: "
             + ", ".join(p.dependency for p in problems),
