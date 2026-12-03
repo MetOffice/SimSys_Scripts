@@ -8,13 +8,19 @@ Unit tests for get_git_sources
 """
 
 import os
+import re
 import subprocess
+import sys
 from shlex import split
 from pathlib import Path
 import pytest
+import yaml
 
 from ..get_git_sources import (
+    MergeConflictError,
+    MergeProblemsError,
     SubprocessRunError,
+    clone_and_merge,
     validate_dependencies,
     determine_mirror_fetch,
     set_https,
@@ -124,20 +130,18 @@ def test_merge_sources(setup_sources):
 
     target_clone = setup_sources / "SimSys_Scripts"
 
-    # Test Remote Source merges cleanly
-    assert (
-        merge_source(
-            "https://github.com/MetOffice/SimSys_Scripts.git",
-            "main",
-            target_clone,
-        )
-        is None
+    # Test Remote Source merges cleanly, returning the commit merged
+    sha = merge_source(
+        "https://github.com/MetOffice/SimSys_Scripts.git",
+        "main",
+        target_clone,
     )
+    assert re.fullmatch(r"[0-9a-f]{40}", sha)
     # Test Local Source Merges Cleanly
-    assert (
-        merge_source(setup_sources / "merge0", "merge0", target_clone, "SimSys_Scripts")
-        is None
+    sha = merge_source(
+        setup_sources / "merge0", "merge0", target_clone, "SimSys_Scripts"
     )
+    assert sha == git(setup_sources / "merge0", "rev-parse", "merge0").strip()
     # Test Local Source Doesn't Merge
     with pytest.raises(RuntimeError):
         merge_source(setup_sources / "merge1", "merge1", target_clone, "SimSys_Scripts")
@@ -359,7 +363,7 @@ def test_merge_resolves_with_rules(conflicting_repos, monkeypatch):
     make_dest, fork = conflicting_repos
 
     dest = make_dest("unresolved")
-    with pytest.raises(RuntimeError, match="code.F90") as err:
+    with pytest.raises(MergeConflictError, match="code.F90") as err:
         merge_source(fork, "theirs", dest)
     message = str(err.value)
     assert "changed by an earlier branch and by theirs" in message
@@ -370,7 +374,9 @@ def test_merge_resolves_with_rules(conflicting_repos, monkeypatch):
         "CONFLICT_RULES", "code.F90=theirs,rose-stem=ours,CONTRIBUTORS.md=union"
     )
     dest = make_dest()
-    assert merge_source(fork, "theirs", dest) is None
+    assert (
+        merge_source(fork, "theirs", dest) == git(fork, "rev-parse", "theirs").strip()
+    )
     assert not (dest / "rose-stem" / "kgo.txt").exists()
     assert (dest / "CONTRIBUTORS.md").read_text() == "alice\nbob\ncarol\n"
     assert (dest / "code.F90").read_text() == "x = 3\n"
@@ -394,7 +400,7 @@ def test_merge_reuses_shared_rerere(conflicting_repos, tmp_path, monkeypatch):
     git(first, "commit", "-q", "--no-edit")
 
     second = make_dest("second")
-    assert merge_source(fork, "theirs", second) is None
+    merge_source(fork, "theirs", second)
     assert (second / "code.F90").read_text() == "x = 5\n"
 
 
@@ -452,21 +458,120 @@ def release_repos(tmp_path, monkeypatch):
     return make_dest, upstream
 
 
-def test_merge_checks_release(release_repos, monkeypatch):
+def deps(upstream, *refs):
     """
-    Branches based on an older or newer release than the base are rejected
+    dependencies.yaml entries merging refs of upstream onto 2026.07.1
     """
 
-    make_dest, upstream = release_repos
+    return [{"source": str(upstream), "ref": ref} for ref in ("2026.07.1", *refs)]
 
-    assert merge_source(upstream, "same", make_dest("same")) is None
-    for branch, relation in (("older", "an older"), ("newer", "a newer")):
-        dest = make_dest(branch)
-        with pytest.raises(RuntimeError, match=f"based on {relation} lfric_apps"):
-            merge_source(upstream, branch, dest)
-        # Nothing merged and the temporary remote removed
-        assert not (dest / f"{branch}.txt").exists()
-        assert "local" not in git(dest, "remote")
+
+def test_merge_checks_release(release_repos, tmp_path, monkeypatch):
+    """
+    Branches based on an older or newer release than the base are rejected,
+    and both are reported by one run
+    """
+
+    _, upstream = release_repos
+
+    dest = tmp_path / "same" / "lfric_apps"
+    pinned = clone_and_merge(deps(upstream, "same"), dest, False, Path(""))
+    # A first entry synced from a local working copy keeps its ref, as
+    # pinning it would drop uncommitted changes
+    assert [p["ref"] for p in pinned] == [
+        "2026.07.1",
+        git(upstream, "rev-parse", "same").strip(),
+    ]
+
+    dest = tmp_path / "mismatch" / "lfric_apps"
+    with pytest.raises(MergeProblemsError) as err:
+        clone_and_merge(deps(upstream, "older", "newer", "same"), dest, False, Path(""))
+    message = str(err.value)
+    assert "2 problem(s) found merging the lfric_apps sources" in message
+    assert "based on an older lfric_apps release" in message
+    assert "based on a newer lfric_apps release" in message
+    # Rejected branches are not merged, later ones still are
+    assert not (dest / "older.txt").exists()
+    assert not (dest / "newer.txt").exists()
+    assert (dest / "same.txt").exists()
+    assert "local" not in git(dest, "remote")
 
     monkeypatch.setenv("RELEASE_CHECK", "")
-    assert merge_source(upstream, "older", make_dest("disabled")) is None
+    dest = tmp_path / "disabled" / "lfric_apps"
+    clone_and_merge(deps(upstream, "older"), dest, False, Path(""))
+    assert (dest / "older.txt").exists()
+
+
+def test_merge_reports_every_problem(release_repos, tmp_path):
+    """
+    A branch that cannot be fetched, one on another release and one that
+    conflicts are all reported by one run; the merge continues past each and
+    is left clean
+    """
+
+    _, upstream = release_repos
+    for branch in ("c1", "c2"):
+        git(upstream, "switch", "-q", "-c", branch, "2026.07.1")
+        (upstream / "shared.txt").write_text(f"{branch}\n")
+        git(upstream, "add", ".")
+        git(upstream, "commit", "-q", "-m", branch)
+    git(upstream, "switch", "-q", "main")
+
+    dest = tmp_path / "all" / "lfric_apps"
+    refs = ("no_such_branch", "older", "c1", "c2", "same")
+    with pytest.raises(MergeProblemsError) as err:
+        clone_and_merge(deps(upstream, *refs), dest, False, Path(""))
+    problems = err.value.problems
+    assert len(problems) == 3
+    assert "could not be fetched" in problems[0] and "no_such_branch" in problems[0]
+    assert "based on an older lfric_apps release" in problems[1]
+    assert "ref: c2" in problems[2] and "shared.txt" in problems[2]
+    # c1 and same merged; c2 aborted, leaving a clean clone
+    assert (dest / "shared.txt").read_text() == "c1\n"
+    assert (dest / "same.txt").exists()
+    assert git(dest, "status", "--porcelain") == ""
+    assert "local" not in git(dest, "remote")
+
+
+def test_merge_sources_check_and_pin(release_repos, tmp_path):
+    """
+    merge_sources.py --check reports problems with exit status 1, and writes
+    a pinned dependencies file only when every source merges
+    """
+
+    _, upstream = release_repos
+    script = Path(__file__).parents[1] / "merge_sources.py"
+    pin = tmp_path / "pinned.yaml"
+
+    def check(*refs):
+        deps_file = tmp_path / "dependencies.yaml"
+        deps_file.write_text(yaml.safe_dump({"lfric_apps": deps(upstream, *refs)}))
+        return subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "-d",
+                str(deps_file),
+                "--check",
+                "--pin",
+                str(pin),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    result = check("older", "same")
+    assert result.returncode == 1
+    assert "based on an older lfric_apps release" in result.stderr
+    assert "Merge check FAILED for: lfric_apps" in result.stderr
+    assert not pin.exists()
+
+    result = check("same")
+    assert result.returncode == 0, result.stderr
+    assert "Merge check passed" in result.stdout
+    pinned = yaml.safe_load(pin.read_text())["lfric_apps"]
+    assert pinned == [
+        {"source": str(upstream), "ref": "2026.07.1"},
+        {"source": str(upstream), "ref": git(upstream, "rev-parse", "same").strip()},
+    ]

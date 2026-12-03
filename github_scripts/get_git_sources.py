@@ -30,7 +30,12 @@ CONFLICT_RERERE_CACHE
 
 Before merging, branches of the dependencies listed in RELEASE_CHECK
 (comma-separated, default lfric_apps, empty to disable) must be based on the
-same release (newest YYYY.MM.N tag they contain) as the source merged so far.
+same release (newest YYYY.MM.N tag they contain) as the first entry.
+
+clone_and_merge() fetches every branch and checks its release before merging
+any, then leaves out branches that cannot be fetched, are on a different
+release or have unresolved conflicts, and merges the rest, so a single run
+reports every problem (as one MergeProblemsError).
 """
 
 import fnmatch
@@ -132,42 +137,130 @@ def datetime_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+class ReleaseMismatchError(RuntimeError):
+    """A branch is based on a different release than the base"""
+
+
+class MergeConflictError(RuntimeError):
+    """A branch has merge conflicts that the conflict rules do not resolve"""
+
+
+class MergeProblemsError(RuntimeError):
+    """
+    Every problem found while merging the sources of one dependency: branches
+    that could not be fetched, are on a different release, or conflict
+    """
+
+    def __init__(self, dependency: str, problems: list[str]):
+        self.dependency = dependency
+        self.problems = problems
+        lines = [
+            "",
+            f"{len(problems)} problem(s) found merging the {dependency} sources.",
+        ]
+        if len(problems) > 1:
+            lines.append(
+                "Branches with a problem are left out, so each later branch is "
+                "checked against the branches above it that merged."
+            )
+        for n, problem in enumerate(problems, 1):
+            lines += ["", f"--- Problem {n} of {len(problems)} " + "-" * 40, problem]
+        super().__init__("\n".join(lines))
+
+
 def clone_and_merge(
     opts: Union[list, dict], loc: Path, use_mirrors: bool, mirror_loc: Path
-) -> None:
+) -> list[dict[str, str]]:
     """
     Wrapper script for calling get_source and merge_source for a single dependency
+
+    Every later entry is fetched and, for dependencies in RELEASE_CHECK, has its
+    release checked before anything is merged. Entries that cannot be fetched,
+    are on a different release or have unresolved conflicts are left out and
+    the rest are still merged, so that one run reports every problem, raised
+    together as a MergeProblemsError.
 
     opts: dict or list of dicts for a dependency in the dependencies file
     loc: path to location to clone to
     use_mirrors: bool, use local git mirrors if true
     mirror_loc: path to local git mirrors
+
+    Returns the entries with each ref replaced by the commit merged, except a
+    first entry synced from a local working copy, which is kept as it is.
     """
     if not isinstance(opts, list):
         opts = [opts]
-
-    for i, values in enumerate(opts):
+    for values in opts:
         if values["ref"] is None:
             values["ref"] = ""
 
-        # Clone the first provided source
-        if i == 0:
-            get_source(
-                values["source"],
-                values["ref"],
-                loc,
-                use_mirrors,
-                mirror_loc,
+    # Clone the first provided source
+    first, later = opts[0], opts[1:]
+    get_source(first["source"], first["ref"], loc, use_mirrors, mirror_loc)
+    pinned = [dict(first)]
+    if ".git" in first["source"]:
+        pinned[0]["ref"] = run_git(loc, "rev-parse", "HEAD").stdout.strip()
+
+    # Fetch every later source and check its release before merging any
+    problems = []
+    fetched = {}
+    for i, values in enumerate(later):
+        try:
+            fetched[i] = fetch_source(
+                values["source"], values["ref"], loc, use_mirrors, mirror_loc
             )
-        # For all other sources, attempt to merge into the first
-        else:
-            merge_source(
-                values["source"],
-                values["ref"],
-                loc,
-                use_mirrors,
-                mirror_loc,
+        except SubprocessRunError as err:
+            problems.append(fetch_failure(values, err))
+    if release_checked(loc.name) and fetched:
+        fetch_release_tags(loc)
+        for i, sha in list(fetched.items()):
+            try:
+                check_release(later[i]["source"], later[i]["ref"], loc, sha)
+            except ReleaseMismatchError as err:
+                problems.append(str(err).strip("\n"))
+                del fetched[i]
+
+    # For all other sources, attempt to merge into the first
+    for i, values in enumerate(later):
+        if i not in fetched:
+            continue
+        try:
+            sha = merge_source(
+                values["source"], values["ref"], loc, use_mirrors, mirror_loc
             )
+        except MergeConflictError as err:
+            problems.append(str(err).strip("\n"))
+            run_command(f"git -C {loc} merge --abort", check=False)
+            continue
+        pinned.append({**values, "ref": sha})
+
+    if problems:
+        raise MergeProblemsError(loc.name, problems)
+    return pinned
+
+
+def fetch_failure(values: dict, err: SubprocessRunError) -> str:
+    """
+    Describe a dependencies.yaml entry that could not be fetched
+    """
+
+    lines = (err.stderr or "").strip().splitlines()
+    # Prefer git's "fatal:" line over the generic advice that follows it
+    reason = [line for line in lines if line.startswith("fatal:")] or lines[-1:]
+    return "\n".join(
+        [
+            "The following branch could not be fetched:",
+            "",
+            f"source: {values['source']}",
+            f"ref: {values['ref']}",
+            "",
+            f"git reported: {reason[0] if reason else err.returncode}",
+            (
+                "Check the source and ref in dependencies.yaml, and that you can "
+                "access the repository."
+            ),
+        ]
+    )
 
 
 def get_source(
@@ -199,22 +292,12 @@ def get_source(
         sync_repo(source, ref, dest)
 
 
-def merge_source(
-    source: Union[Path, str],
-    ref: str,
-    dest: Path,
-    use_mirrors: bool = False,
-    mirror_loc: Path = Path(""),
-) -> None:
+def remote_location(
+    source: Path | str, ref: str, use_mirrors: bool, mirror_loc: Path
+) -> tuple[Path | str, str]:
     """
-    Merge git source into a local git clone. Assumes dest is a git clone that this
-    source can be merged into.
+    Return the remote to fetch a source from and the ref to fetch
     """
-
-    logger.info(
-        f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Merging "
-        f"{source} at ref {ref} into {dest.name}"
-    )
 
     if not any(
         [g for g in ["https:", "git@", "localmirrors:"] if str(source).startswith(g)]
@@ -235,33 +318,85 @@ def merge_source(
         # Not using a clone or the mirrors
         remote_path = source
         fetch = ref
+    return remote_path, fetch
 
+
+def fetch_from_local_remote(
+    source: Path | str,
+    ref: str,
+    dest: Path,
+    use_mirrors: bool,
+    mirror_loc: Path,
+) -> str:
+    """
+    Fetch a source into dest's FETCH_HEAD through a temporary remote "local"
+    and return the commit fetched. The caller must remove the remote.
+    """
+
+    remote_path, fetch = remote_location(source, ref, use_mirrors, mirror_loc)
+    # Remove a remote left behind by an interrupted run
+    run_command(f"git -C {dest} remote remove local", check=False)
     run_command(f"git -C {dest} remote add local {remote_path}")
-
     run_command(f"git -C {dest} fetch local {fetch}")
+    return run_git(dest, "rev-parse", "FETCH_HEAD^{commit}").stdout.strip()
+
+
+def fetch_source(
+    source: Path | str,
+    ref: str,
+    dest: Path,
+    use_mirrors: bool = False,
+    mirror_loc: Path = Path(""),
+) -> str:
+    """
+    Fetch a source into dest without merging it and return the commit fetched
+    """
 
     try:
-        check_release(source, ref, dest)
-    except RuntimeError:
-        run_command(f"git -C {dest} remote remove local")
-        raise
+        return fetch_from_local_remote(source, ref, dest, use_mirrors, mirror_loc)
+    finally:
+        run_command(f"git -C {dest} remote remove local", check=False)
 
-    enable_rerere(dest, dest.name)
 
-    command = f"git -C {dest} merge --no-gpg-sign --no-edit FETCH_HEAD"
-    result = run_command(command, check=False)
-    if result.returncode:
-        # A merge left in progress means conflicts, possibly all already
-        # resolved by rerere; anything else is a real failure
-        if merge_in_progress(dest):
-            handle_merge_conflicts(source, ref, dest, dest.name)
-        else:
-            raise SubprocessRunError(
-                command, result.returncode, result.stdout, result.stderr
-            )
+def merge_source(
+    source: Union[Path, str],
+    ref: str,
+    dest: Path,
+    use_mirrors: bool = False,
+    mirror_loc: Path = Path(""),
+) -> str:
+    """
+    Merge git source into a local git clone. Assumes dest is a git clone that this
+    source can be merged into. Returns the commit merged.
+    Raises MergeConflictError, leaving the merge in progress, if conflicts
+    remain after applying the conflict rules.
+    """
 
-    # Remove the added remote
-    run_command(f"git -C {dest} remote remove local")
+    logger.info(
+        f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Merging "
+        f"{source} at ref {ref} into {dest.name}"
+    )
+
+    try:
+        sha = fetch_from_local_remote(source, ref, dest, use_mirrors, mirror_loc)
+
+        enable_rerere(dest, dest.name)
+
+        command = f"git -C {dest} merge --no-gpg-sign --no-edit FETCH_HEAD"
+        result = run_command(command, check=False)
+        if result.returncode:
+            # A merge left in progress means conflicts, possibly all already
+            # resolved by rerere; anything else is a real failure
+            if merge_in_progress(dest):
+                handle_merge_conflicts(source, ref, dest, dest.name)
+            else:
+                raise SubprocessRunError(
+                    command, result.returncode, result.stdout, result.stderr
+                )
+    finally:
+        # Remove the added remote
+        run_command(f"git -C {dest} remote remove local", check=False)
+    return sha
 
 
 CONFLICT_STRATEGIES = ("ours", "theirs", "union", "fail")
@@ -286,27 +421,44 @@ def newest_release(loc: Path, rev: str) -> Optional[str]:
     return max(releases, key=release_key)
 
 
-def check_release(source: str, ref: str, dest: Path) -> None:
+def release_checked(dependency: str) -> bool:
     """
-    For dependencies listed in RELEASE_CHECK (default lfric_apps; empty to
-    disable), raise an error if the fetched branch (FETCH_HEAD) is based on a
-    different release, older or newer, than the source merged so far (HEAD).
+    Return whether branches of dependency must be on the base release: it is
+    listed in RELEASE_CHECK (default lfric_apps; empty to disable)
     """
 
     checked = os.environ.get("RELEASE_CHECK", DEFAULT_RELEASE_CHECK).split(",")
-    if dest.name not in [c.strip() for c in checked]:
-        return
+    return dependency in [c.strip() for c in checked]
 
-    # Release tags are not fetched with a single ref, so get them from the
-    # repository the base was cloned from
-    fetched = run_git(dest, "rev-parse", "FETCH_HEAD").stdout.strip()
-    run_command(
+
+def fetch_release_tags(dest: Path) -> None:
+    """
+    Release tags are not fetched with a single ref, so get them from the
+    repository the base was cloned from
+    """
+
+    result = run_command(
         f"git -C {dest} fetch -q --no-tags --no-write-fetch-head origin "
         "+refs/tags/*:refs/tags/*",
         check=False,
     )
+    if result.returncode:
+        logger.warning(
+            f"Could not fetch release tags for {dest.name} from origin; the "
+            "release check uses the tags already in the clone\n"
+            f"{(result.stderr or '').strip()}"
+        )
+
+
+def check_release(source: str, ref: str, dest: Path, rev: str) -> None:
+    """
+    Raise ReleaseMismatchError if commit rev of the branch is based on a
+    different release, older or newer, than the source merged so far (HEAD).
+    Call fetch_release_tags first.
+    """
+
     base = newest_release(dest, "HEAD")
-    branch = newest_release(dest, fetched)
+    branch = newest_release(dest, rev)
     if base is None or branch is None:
         logger.warning(
             f"Cannot determine the release of {ref} or of the {dest.name} base; "
@@ -317,7 +469,7 @@ def check_release(source: str, ref: str, dest: Path) -> None:
         return
 
     relation = "an older" if release_key(branch) < release_key(base) else "a newer"
-    raise RuntimeError(
+    raise ReleaseMismatchError(
         "\n".join(
             [
                 "",
@@ -518,7 +670,9 @@ def handle_merge_conflicts(source: str, ref: str, loc: Path, dependency: str) ->
         logger.warning(f"Resolved merge conflict in {path} ({strategy}): {action}")
 
     if unresolved:
-        raise RuntimeError(conflict_report(source, ref, loc, dependency, unresolved))
+        raise MergeConflictError(
+            conflict_report(source, ref, loc, dependency, unresolved)
+        )
 
     run_command(f"git -C {loc} commit --no-gpg-sign --no-edit")
 
