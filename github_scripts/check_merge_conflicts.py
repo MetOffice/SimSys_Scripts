@@ -35,10 +35,13 @@ Conflict resolution is modelled on the get_git_sources.py used by the suite:
 Each setting is taken from the command line, then the environment, then
 [env] in the rose-app.conf of the app containing the dependencies file.
 
-Branches of the dependencies in --release-check (default: RELEASE_CHECK, else
-lfric_apps) must be based on the same release as the first entry, as enforced
-by get_git_sources.py; a branch on an older or newer release fails its merge
-step. Drift in other dependencies is reported as a warning.
+With --resolver rules, branches of the dependencies in --release-check
+(default: RELEASE_CHECK, else lfric_apps) must be based on the same release as
+the first entry, as enforced by get_git_sources.py; a branch on an older or
+newer release fails its merge step, and the later steps are checked without
+it, as they would be once it is removed or rebased. The legacy script has no
+release check, so with --resolver legacy, and in other dependencies, drift is
+reported as a warning only.
 
 Exit status: 0 if the extract would succeed, 1 if it would fail, 2 on
 usage/git errors.
@@ -109,8 +112,32 @@ GIT_ENV = {
 }
 
 
+MIN_GIT_VERSION = (2, 38)
+
+
 class GitError(Exception):
     pass
+
+
+def git_version_error() -> str | None:
+    """Return an error message if git is missing or older than
+    MIN_GIT_VERSION (needed for `git merge-tree --write-tree`), else None."""
+    try:
+        output = subprocess.run(
+            ["git", "--version"], capture_output=True, text=True, check=True
+        ).stdout
+    except (OSError, subprocess.CalledProcessError) as err:
+        return f"cannot run git: {err}"
+    match = re.search(r"(\d+)\.(\d+)", output)
+    if not match:
+        return f"cannot determine the git version from '{output.strip()}'"
+    if tuple(int(n) for n in match.groups()) < MIN_GIT_VERSION:
+        required = ".".join(str(n) for n in MIN_GIT_VERSION)
+        return (
+            f"git {required} or later is needed (for git merge-tree "
+            f"--write-tree), found '{output.strip()}'"
+        )
+    return None
 
 
 # -----------------------------------------------------------------------------
@@ -150,8 +177,18 @@ class Repo:
         return self.git(*args, env=env).stdout.strip()
 
     def fetch(self, source: str, ref: str, dest_ref: str) -> str:
-        self.git("fetch", "-q", "--no-tags", source, ref or "HEAD")
-        sha = self.out("rev-parse", "FETCH_HEAD^{commit}")
+        # Fetch straight into dest_ref rather than through FETCH_HEAD, which
+        # is shared by every run using this cache and could be overwritten by
+        # a concurrent run before it is read
+        self.git(
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            source,
+            f"+{ref or 'HEAD'}:{dest_ref}",
+        )
+        sha = self.out("rev-parse", f"{dest_ref}^{{commit}}")
         self.git("update-ref", dest_ref, sha)
         return sha
 
@@ -458,11 +495,30 @@ def simulate_step(
 
 
 def simulate_sequence(
-    repo: Repo, base: str, entries: list[Entry], resolver: Resolver, on_conflict: str
+    repo: Repo,
+    base: str,
+    entries: list[Entry],
+    resolver: Resolver,
+    on_conflict: str,
+    rejected: dict[str, str] | None = None,
 ) -> list[StepResult]:
+    """Simulate merging entries in order. Entries in `rejected` (label ->
+    message) fail the release check: the extract stops there, so they are
+    reported as failing but not merged, and later steps are simulated
+    without them, as they would be once the branch is removed or rebased."""
+    rejected = rejected or {}
     steps = []
     head = base
     for entry in entries:
+        if entry.label in rejected:
+            steps.append(
+                StepResult(
+                    entry=entry.label,
+                    outcome="fail-release",
+                    message=rejected[entry.label],
+                )
+            )
+            continue
         if entry.sha is None:
             steps.append(
                 StepResult(
@@ -709,7 +765,8 @@ def print_repo_report(name: str, rep: dict, max_files: int) -> None:
         print(f"  {s.entry:<55} {s.outcome}")
         if s.message:
             print(f"      {s.message}")
-        if s.failed and rep.get("pairwise", {}).get(s.entry):
+        conflict_failure = s.failed and s.outcome not in ("fail-release", "error")
+        if conflict_failure and rep.get("pairwise", {}).get(s.entry):
             earlier = [
                 lbl
                 for lbl, n in rep["pairwise"][s.entry].items()
@@ -884,7 +941,28 @@ def check_repository(
         for e in branches
     }
 
-    steps = simulate_sequence(repo, base.sha, branches, resolver, args.on_conflict)
+    # Only get_git_sources.py with CONFLICT_RULES support (--resolver rules)
+    # checks releases; the legacy script merges drifted branches regardless
+    rejected: dict[str, str] = {}
+    if resolver.mode == "rules" and name in args.release_check:
+        for label, d in rep["drift"].items():
+            if (
+                d
+                and d["base_release"]
+                and d["branch_release"]
+                and d["base_release"] != d["branch_release"]
+            ):
+                rejected[label] = (
+                    f"based on release {d['branch_release']}, base is "
+                    f"{d['base_release']}: remove the branch or rebase it onto "
+                    f"{d['base_release']} (later steps are checked without it)"
+                )
+    merged = [b for b in branches if b.label not in rejected]
+    unmerged = [b for b in branches if b.label in rejected]
+
+    steps = simulate_sequence(
+        repo, base.sha, branches, resolver, args.on_conflict, rejected
+    )
     rep["steps"] = [asdict(s) for s in steps]
     rep["entries"] = {
         e.label: {"source": e.source, "ref": e.ref, "sha": e.sha, "error": e.error}
@@ -895,21 +973,29 @@ def check_repository(
         "failures": sum(1 for s in steps if s.failed),
     }
 
-    if not args.no_pairwise and len([b for b in branches if b.sha]) > 1:
+    if not args.no_pairwise and len([b for b in merged if b.sha]) > 1:
         log(args, f"pairwise checks for {name}")
-        rep["pairwise"] = pairwise(repo, branches, resolver)
+        rep["pairwise"] = pairwise(repo, merged, resolver)
 
-    if not args.no_suggest and rep["totals"]["failures"] and len(branches) > 1:
+    # Reordering cannot fix a release mismatch, so only search the order of
+    # the branches that are merged
+    has_conflicts = any(s.failed for s in steps if s.entry not in rejected)
+    if not args.no_suggest and has_conflicts and len(merged) > 1:
         log(args, f"searching merge order for {name}")
-        order = suggest_order(
-            repo,
-            base.sha,
-            branches,
-            resolver,
-            args.on_conflict,
-            {k: d["upstream_ahead"] for k, d in rep["drift"].items() if d},
+        order = (
+            suggest_order(
+                repo,
+                base.sha,
+                merged,
+                resolver,
+                args.on_conflict,
+                {k: d["upstream_ahead"] for k, d in rep["drift"].items() if d},
+            )
+            + unmerged
         )
-        new_steps = simulate_sequence(repo, base.sha, order, resolver, args.on_conflict)
+        new_steps = simulate_sequence(
+            repo, base.sha, order, resolver, args.on_conflict, rejected
+        )
         unresolved = sum(s.n_unresolved for s in new_steps)
         failures = sum(1 for s in new_steps if s.failed)
         rep["order_searched"] = True
@@ -918,26 +1004,10 @@ def check_repository(
             rep["totals"]["unresolved"],
         ):
             rep["suggested_order"] = {
-                "order": [e.label for e in order],
+                "order": [e.label for e in order if e.label not in rejected],
                 "unresolved": unresolved,
                 "failures": failures,
             }
-
-    if name in args.release_check:
-        for step in rep["steps"]:
-            d = rep["drift"].get(step["entry"])
-            if (
-                d
-                and d["base_release"]
-                and d["branch_release"]
-                and (d["base_release"] != d["branch_release"])
-            ):
-                step["outcome"] = "fail-release"
-                step["message"] = (
-                    f"based on release {d['branch_release']}, base is "
-                    f"{d['base_release']}: remove the branch or rebase it onto "
-                    f"{d['base_release']}"
-                )
     return rep
 
 
@@ -1039,6 +1109,10 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    version_error = git_version_error()
+    if version_error:
+        print(f"error: {version_error}", file=sys.stderr)
+        return 2
     args.release_check = [r.strip() for r in args.release_check.split(",")]
     if args.dependencies.is_dir():
         args.dependencies = args.dependencies / "dependencies.yaml"

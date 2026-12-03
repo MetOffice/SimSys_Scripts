@@ -12,6 +12,7 @@ import subprocess
 
 import pytest
 
+from .. import check_merge_conflicts
 from ..check_merge_conflicts import main, parse_rules, path_matches
 
 
@@ -166,3 +167,73 @@ def test_release_check(tmp_path, upstream):
     status, rep = check(tmp_path, upstream, ["older", "clean"], "--no-fetch")
     assert status == 0
     assert [s["outcome"] for s in rep["steps"]] == ["clean", "clean"]
+
+
+def test_release_mismatch_not_merged(tmp_path, upstream, capsys):
+    """
+    A branch failing the release check is not merged into the simulation, so
+    later branches are not blamed for conflicts it brings in
+    """
+
+    status, rep = check(tmp_path, upstream, ["drift", "rs"], "--release-check", "repo")
+    assert status == 1
+    rejected, later = rep["steps"]
+    assert rejected["outcome"] == "fail-release"
+    assert "later steps are checked without it" in rejected["message"]
+    # rs only conflicts with the newer release that drift brings in
+    assert later["outcome"] == "clean"
+    assert later["conflicts"] == {}
+    assert "pairwise" not in rep
+    assert "combination of branches" not in capsys.readouterr().out
+
+
+def test_legacy_has_no_release_check(tmp_path, upstream):
+    """
+    The legacy get_git_sources.py does not check releases, so drift is only a
+    warning with --resolver legacy
+    """
+
+    status, rep = check(
+        tmp_path,
+        upstream,
+        ["older", "clean"],
+        "--resolver",
+        "legacy",
+        "--release-check",
+        "repo",
+    )
+    assert status == 0
+    assert [d["status"] for d in rep["drift"].values()] == ["older", "ok"]
+    assert [s["outcome"] for s in rep["steps"]] == ["clean", "clean"]
+
+
+def test_fetch_by_commit_hash(tmp_path, upstream):
+    """
+    Refs given as a full commit hash are fetched
+    """
+
+    sha = subprocess.run(
+        ["git", "-C", str(upstream), "rev-parse", "clean"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    status, rep = check(tmp_path, upstream, [sha])
+    assert status == 0
+    fetched = [e["sha"] for e in rep["entries"].values() if e["ref"] == sha]
+    assert fetched == [sha]
+
+
+@pytest.mark.parametrize(
+    "version, ok",
+    [("git version 2.37.9", False), ("git version 2.38.0", True), ("2.52.0", True)],
+)
+def test_git_version_check(monkeypatch, version, ok):
+    def fake_run(*args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, stdout=version, stderr="")
+
+    monkeypatch.setattr(check_merge_conflicts.subprocess, "run", fake_run)
+    error = check_merge_conflicts.git_version_error()
+    assert (error is None) == ok
+    if not ok:
+        assert "2.38 or later" in error
