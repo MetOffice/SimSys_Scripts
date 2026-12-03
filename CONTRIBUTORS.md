@@ -8,3 +8,4 @@
 | ericaneininger    | Erica Neininger  | Met Office  | 2026-10-05 |
 | t00sa             | Sam Clarke-Green | Met Office  | 2026-10-13 |
 | r-sharp           | R Sharp          | Met Office  | 2026-10-19 |
+| zmaalick          | Zubair Maalick   | Met Office  | 2026-12-01 |
