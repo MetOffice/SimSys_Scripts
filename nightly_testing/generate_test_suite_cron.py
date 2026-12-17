@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-# *****************************COPYRIGHT*******************************
+# -----------------------------------------------------------------------------
 # (C) Crown copyright Met Office. All rights reserved.
-# For further details please refer to the file COPYRIGHT.txt
-# which you should have received as part of this distribution.
-# *****************************COPYRIGHT*******************************
-
+# The file LICENCE, distributed with this code, contains details of the terms
+# under which the code may be used.
+# -----------------------------------------------------------------------------
 """
 Script to generate a cron file, from which nightly testing is run.
 Cron jobs are based on a provided yaml config file (-c command line option) and
@@ -35,6 +34,7 @@ import argparse
 import os
 import subprocess
 import sys
+
 import yaml
 
 DEPENDENCIES = {
@@ -54,7 +54,7 @@ DEPENDENCIES = {
 }
 
 CLONE_DIR = os.path.join(os.getenv("TMPDIR", "."), os.getenv("USER", "unknown"))
-MIRROR_PATH = "/data/users/gitassist/git_mirrors/"
+MIRROR_PATH = "localmirrors:MetOffice"
 UMDIR = os.getenv("UMDIR", ".")
 CYLC = "bash -l cylc"
 DATE_BASE = "date +\\%Y-\\%m-\\%d"
@@ -71,19 +71,24 @@ def run_command(command):
 
 def create_git_clone_cron(repo):
     """
-    Return a string of cron commands to get a git clone from the gitassist mirror
+    Return a string of cron commands to get a git clone from the Met Office local mirror
     Runs at 23:30 each day before all other tasks
+    Report/Email only errors encountered during the clone process
     """
 
     clone_path = os.path.join(CLONE_DIR, f"clone_{repo}")
-    repo_mirror = os.path.join(MIRROR_PATH, "MetOffice", f"{repo}.git")
+    repo_mirror = f"{MIRROR_PATH}/{repo}.git"
 
-    command = f"# Clone {repo} - every day at 23:30 #"
-    length = len(command)
-    command = f"{length * '#'}\n{command}\n{length * '#'}\n30 23 * * * "
-    command += f"rm -rf {clone_path} ; "
-    command += f"GIT_TRACE=1 GIT_TRACE_PERFORMANCE=1 git clone --shared {repo_mirror} {clone_path}"
-    return command + "\n\n\n"
+    header = f"# Clone {repo} - every day at 23:30 #"
+    border = "#" * len(header)
+    cron_cmd = (
+        "30 23 * * * "
+        f"OUT=$(rm -rf {clone_path} && "
+        f"GIT_TRACE=1 GIT_TRACE_PERFORMANCE=1 git clone --shared {repo_mirror} {clone_path} 2>&1) "
+        '|| echo "$OUT"'
+    )
+
+    return f"{border}\n{header}\n{border}\n{cron_cmd}\n\n\n"
 
 
 def generate_cron_timing_str(suite, mode):
